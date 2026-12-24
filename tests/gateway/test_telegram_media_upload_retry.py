@@ -8,6 +8,7 @@ already be in the chat, so it is never resent in any shape and never reported as
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -91,6 +92,45 @@ async def test_unsent_retries_are_bounded(adapter, tmp_path, error):
     assert len(reads) == 3
     assert result.success is False and not (result.raw_response or {}).get("ambiguous")
     BasePlatformAdapter.send_document.assert_awaited_once()  # the notice, once the budget is spent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("photo_error,document_error,ambiguous", [
+    (_bad_gateway, _bad_gateway, False),
+    (_connect_error, _read_error, True),
+], ids=["telegram-502", "lost-document-reply"])
+async def test_photo_fallback_judges_the_document_on_its_own(adapter, tmp_path, photo_error, document_error, ambiguous):
+    path = tmp_path / "chart.png"
+    path.write_bytes(b"chart")
+    photos = _uploads(adapter, "send_photo", [photo_error() for _ in range(3)])
+    documents = _uploads(adapter, "send_document", [document_error() for _ in range(3)])
+
+    result = await adapter.send_image_file("123", str(path))
+
+    assert len(photos) == 3
+    assert len(documents) == (1 if ambiguous else 3)
+    assert bool((result.raw_response or {}).get("ambiguous")) is ambiguous
+    assert BasePlatformAdapter.send_document.await_count == (0 if ambiguous else 1)
+
+
+@pytest.mark.asyncio
+async def test_reply_album_exhausting_telegram_5xx_notifies_once(adapter, tmp_path):
+    path = tmp_path / "chart #1.png"
+    path.write_bytes(b"chart")
+    adapter._bot.send_media_group = AsyncMock(side_effect=[_bad_gateway() for _ in range(3)])
+    adapter.send_image_file = AsyncMock()
+    adapter.emit_warning = AsyncMock(return_value=SendResult(success=True))
+    event = SimpleNamespace(source=SimpleNamespace(chat_id="123"))
+    results = []
+
+    await adapter._send_image_batch(event, [("file://" + quote(str(path)), "")], {}, 0, results.append)
+
+    assert adapter._bot.send_media_group.await_count == 3
+    adapter.send_image_file.assert_not_awaited()
+    assert results[0].success is False
+    assert results[0].raw_response["failed"] == [(str(path), "Bad Gateway")]
+    assert not results[0].raw_response["ambiguous"]
+    adapter.emit_warning.assert_awaited_once()
 
 
 @pytest.mark.asyncio

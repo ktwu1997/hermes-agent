@@ -140,9 +140,11 @@ class TelegramMediaFloodMixin:
             recovered = await self._media_flood_recover(e, chat_id, redo, what, source, metadata)
             if recovered is not None:
                 return recovered
-            # The request left and no answer came back: it may be in the chat, so no fallback
-            # re-upload (photo -> document) and no failure notice (#62079).
-            return unconfirmed_media_result(e, what) or await on_error(e)
+            # Leave the handler before a fallback upload so the photo error cannot become
+            # the document error's implicit __context__ and change its retry decision.
+            error = e
+        # A lost reply still suppresses both the fallback and the failure notice (#62079).
+        return unconfirmed_media_result(error, what) or await on_error(error)
 
     async def _media_flood_recover(
         self, error: Exception, chat_id, redo: Redo, what: str, source: Optional[str] = None, metadata=None,

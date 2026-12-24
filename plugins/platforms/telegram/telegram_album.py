@@ -2,11 +2,11 @@
 standalone sender.
 
 Telegram's own 5xx JSON answer (Bad Gateway) resends the SAME ``sendMediaGroup`` with the text
-lane's budget, never photo by photo. A chunk that may already be in the chat (a timeout, a 504, a
-reset after the write, an HTML 5xx page, or a 5xx JSON answer once that budget is spent:
-``telegram_send_errors``) is reported ambiguous and never resent. Any other failure (a Bot API
-refusal, a flood wait, a connect/pool failure whose request never left, a local error) falls back
-photo by photo. A stale forum topic ("thread not found") retries once without the topic.
+lane's budget, never photo by photo. If every attempt gets that answer, the chunk failed. A chunk
+that may already be in the chat (a timeout, a 504, a reset after the write, an HTML 5xx page)
+is reported ambiguous and never resent. Any other failure (a Bot API refusal, a flood wait, a
+connect/pool failure whose request never left, a local error) falls back photo by photo. A stale
+forum topic ("thread not found") retries once without the topic.
 """
 
 from __future__ import annotations
@@ -19,19 +19,11 @@ from typing import Any, Optional
 from urllib.parse import unquote
 
 from gateway.platforms.base import SendResult
+from plugins.platforms.telegram import telegram_send_errors as kinds
 
 logger = logging.getLogger(__name__)
 
 ALBUM_LIMIT = 10  # Telegram's media-group cap
-
-
-def reply_lost(error: Exception) -> bool:
-    """True when the chunk may already be in the chat (``telegram_send_errors.may_have_delivered``:
-    a timeout, a 504, a reset after the write, a 5xx answer left after its same-request retries).
-    Only a refusal, a flood wait, a connect/pool failure (nothing left) or a local error falls back
-    photo by photo."""
-    from plugins.platforms.telegram.telegram_send_errors import may_have_delivered
-    return may_have_delivered(error)
 
 
 def _stale_topic(adapter: Any, error: Exception, metadata: Optional[dict]) -> bool:
@@ -146,7 +138,6 @@ async def _send_chunk(adapter: Any, chat_id: str, media: list, opened: list, met
     """``sendMediaGroup``, the same request again on Telegram's 5xx JSON answer (the text lane's
     budget), plus one retry without a stale forum topic. Returns the metadata the rest of the batch
     should use; raises the send's error."""
-    from plugins.platforms.telegram import telegram_send_errors as kinds
     from plugins.platforms.telegram.adapter import _redact_telegram_error_text as redact
 
     def reset() -> None:
@@ -226,7 +217,12 @@ async def send_photo_album(
                 delivered = True
                 continue
             except Exception as err:
-                if reply_lost(err):
+                kind = kinds.send_error_kind(err)
+                if kind == kinds.SERVER_ERROR:
+                    reason = redact(err)
+                    failed.extend((_local_path(url) or url, reason) for url, _ in sent)
+                    continue
+                if kind == kinds.LOST:
                     logger.warning(
                         "[%s] send_media_group reply lost (chunk %d/%d); not resending, it may have been posted: %s",
                         adapter.name, chunk_idx + 1, len(chunks), redact(err), exc_info=True)
