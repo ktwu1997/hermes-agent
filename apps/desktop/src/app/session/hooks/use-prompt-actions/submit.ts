@@ -552,7 +552,8 @@ function firstTitlePreview(attachments: ComposerAttachment[]): string | undefine
 // presence at most once per user-initiated submit so busy retries do not spam reports.
 function createPromptSender(
   requestGateway: SubmitPromptDeps['requestGateway'],
-  options?: SubmitTextOptions
+  options: SubmitTextOptions | undefined,
+  onLostReply: () => void
 ): (sent: Record<string, unknown>) => Promise<SubmitReceipt> {
   let presenceFlushed = false
 
@@ -563,7 +564,10 @@ function createPromptSender(
     }
 
     return requestGateway<SubmitReceipt>('prompt.submit', sent, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS).catch(error => {
-      reportUncertainDelivery(error, options)
+      if (reportUncertainDelivery(error, options) === 'disconnected' && sent.submission_id) {
+        onLostReply()
+      }
+
       throw error
     })
   }
@@ -1410,11 +1414,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // No pre-send stale-transcript guard (removed on main, fcfc5c66ede):
         // windows on one backend share the live session and turns are
         // serialized, so a send from a window behind its chat cannot fork it.
-        trackPendingSubmission(targetStoredSessionId ?? liveSessionId, {
-          id: submissionId,
-          text,
-          displayText: options?.displayText
-        })
+        const pendingSessionId = targetStoredSessionId ?? liveSessionId
+        const pendingEntry = { id: submissionId, text, displayText: options?.displayText }
+        trackPendingSubmission(pendingSessionId, pendingEntry)
 
         const imageAttachments = syncedAttachments
           .filter(attachment => (attachment.kind === 'image' || isMediaAttachmentKind(attachment.kind)) && attachment.mime)
@@ -1469,8 +1471,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           return abortForSessionSwitch(liveSessionId)
         }
 
-        const sendPrompt = createPromptSender(requestGateway, options)
-        let submitErr: unknown = null
+        let lostReply = false
+        const sendPrompt = createPromptSender(requestGateway, options, () => {
+          // Reconnect may read the journal before the prepared payload finishes saving.
+          trackPendingSubmission(pendingSessionId, { ...pendingEntry, status: 'unconfirmed' })
+          lostReply = true
+        })
         let legacyAccepted = false
         // The identity the backend actually accepted: the live runtime id,
         // replaced below when a stale binding was recovered.
@@ -1596,12 +1602,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             }
 
             if ((result?.submission_id ?? result?.admission_id) === submissionId) {
-              trackPendingSubmission(targetStoredSessionId ?? liveSessionId, {
-                id: submissionId,
-                text,
-                displayText: options?.displayText,
-                status: result.status
-              })
+              trackPendingSubmission(pendingSessionId, { ...pendingEntry, status: result.status })
 
               // Queued is also the initial receipt for an idle session's first
               // turn. Keep its input and any start event that raced this ACK;
@@ -1682,14 +1683,17 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             return abortForSessionSwitch(sessionId)
           }
 
-          submitErr = firstErr
-        }
-
-        if (submitErr !== null) {
-          // The entry an explicit retry adopts must exist before the failure is reported.
+          // Keep the prepared identity for an explicit retry, even if the reply was lost.
           await journaled.catch(error => console.warn('[prepared-submission-write]', error))
 
-          throw submitErr
+          if (lostReply) {
+            dropOptimistic(sessionId)
+            releaseBusy()
+
+            return false
+          }
+
+          throw firstErr
         }
 
         // The gateway admitted it: a failed journal retirement (ENOSPC/EIO) must not report a

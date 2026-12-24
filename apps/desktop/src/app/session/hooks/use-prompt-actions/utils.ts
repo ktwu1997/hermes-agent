@@ -1,5 +1,5 @@
 import type { AppendMessage } from '@assistant-ui/react'
-import { jsonRpcErrorReason, JsonRpcGatewayError } from '@hermes/shared'
+import { gatewayFailureKind, jsonRpcErrorReason, JsonRpcGatewayError } from '@hermes/shared'
 
 import { translateNow, type Translations } from '@/i18n'
 import type { ChatMessage } from '@/lib/chat-messages'
@@ -971,6 +971,8 @@ export function reportUncertainDelivery(error: unknown, options?: SubmitTextOpti
   }
   if (!isSessionBusyError(error) && !isSessionNotFoundError(error)) {
     options?.onDeliveryUnknown?.()
+
+    return gatewayFailureKind(error)
   }
 }
 

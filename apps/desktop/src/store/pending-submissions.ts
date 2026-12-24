@@ -393,7 +393,11 @@ function updateKnownReceipts(known: Record<string, PendingSubmission>, value: Ra
   for (const [id, entry] of Object.entries(known)) {
     if (entry.status && entry.status !== 'retired' && !value.some(raw => raw?.admission_id === id) &&
         !predates(fence, entry.seen)) {
-      known[id] = { id, text: '', status: 'retired', at: Date.now() }
+      // An unconfirmed send may never have arrived. Stop watching it without blocking a
+      // later admission under the same id when the user explicitly retries.
+      known[id] = entry.status === 'unconfirmed'
+        ? { ...entry, status: undefined }
+        : { id, text: '', status: 'retired', at: Date.now() }
     }
   }
 
